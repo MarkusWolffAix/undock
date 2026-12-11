@@ -1,0 +1,85 @@
+#!/bin/zsh
+# Runs bin/undock against simulated drives, NAS and network. Touches nothing real.
+cd "${0:A:h}/.."
+T=$(mktemp -d); export T
+export HOME="$T/home"; mkdir -p "$HOME/.config/undock"
+cat > "$HOME/.config/undock/config" <<'CFG'
+HOME_ROUTER="aa:bb:cc:dd:ee:ff"
+NAS_URLS=("smb://user@nas.test/SHARE")
+CLOUD_APPS=("OneDrive" "Google Drive")
+CFG
+cat > "$T/stubs.zsh" <<'STUB'
+call() { print -r -- "CALL $*" >> "$T/calls"; }
+sleep() { :; }; lsof() { :; }; hdiutil() { :; }; ping() { :; }
+tmutil() { [[ $1 == status ]] && { [[ $TM == 1 && ! -e $T/tmstop ]] && print "Running = 1;"; return 0; }; call tmutil $1; touch "$T/tmstop"; }
+networksetup() { print "Hardware Port: Wi-Fi\nDevice: en0"; }
+ifconfig() { print "lo0 en0 en3"; }
+ipconfig() { case "$1 $2" in
+  "getoption en0") [[ $WIFI == 0 ]] || print 10.0.0.1 ;;
+  "getoption en3") [[ $WIRED == 1 ]] && print 10.0.0.1 ;;
+  "getifaddr en0") [[ $WIFI == 0 ]] || print 10.0.0.2 ;; esac }
+arp() { print "? (10.0.0.1) at ${MAC:-AA:BB:CC:DD:EE:FF} on en0"; }
+curl() { [[ $NET == 0 ]] || print Success; }
+nettop() { print ",bytes_in,bytes_out,\nx.1,9999999,0,\n,bytes_in,bytes_out,\nidle.2,10,10,"
+  [[ $TRAFFIC == 1 && ! -e $T/quiet ]] && print "Google Drive.3,3000000,0,"; [[ $CLICK2 == Wait ]] && touch "$T/quiet"; return 0; }
+mount() { [[ $USB == 0 || -e $T/ejected ]] || print -l "/dev/disk5s1 on /Volumes/Data (apfs, local)" "/dev/disk5s3 on /Volumes/Time Machine (apfs, local)"
+  [[ $NAS == 0 || -e $T/nasgone ]] || print "//user@nas.test/SHARE on /Volumes/SHARE (smbfs, nodev)"; }
+diskutil() { case $1 in
+  list) print "/dev/disk4 (external, physical):" ;;
+  info) print "   Part of Whole:   disk5\n   APFS Physical Store:   disk4s1" ;;
+  eject) call diskutil $*; [[ $DISK != busy ]] && touch "$T/ejected" ;;
+  unmount) call diskutil $*; [[ $NAS != busy ]] && touch "$T/nasgone" ;; esac }
+nc() { return 0; }; pgrep() { [[ $APPS == 1 ]]; }; open() { call open $*; }
+osascript() { call osascript mount ${@[-1]}; }
+dialog() { call "DIALOG[$2] ${1//$'\n'/ | }"; case $1 in Where*) print -r -- "$CLICK" ;; *Still\ transferring*|*not\ connected*) print -r -- "$CLICK2" ;; esac; }
+popup() { call "POPUP[$2] ${1//$'\n'/ | }"; }
+STUB
+
+# The stubs go in right before the main part, where the first command runs.
+# Without them the tests would eject real drives, so refuse to run.
+awk '/^# =+ main$/{print "source \"$T/stubs.zsh\" || exit 99"; n++} {print} END{exit n != 1}' bin/undock > "$T/undock" &&
+  [[ $(grep -c '^source "$T/stubs.zsh" || exit 99$' "$T/undock") == 1 ]] || { print "ABORT: stubs not active"; exit 2; }
+
+pass=0 bad=0
+S="$HOME/Library/Application Support/undock"
+t() {   # t "name" "VAR=x ..." "args" "expected regex in calls" ["forbidden regex"]
+  rm -f "$T"/{calls,ejected,nasgone,tmstop,quiet}; touch "$T/calls"
+  env ${(z)2:-X=1} CLICK="$CLICK" CLICK2="$CLICK2" zsh "$T/undock" ${=3} > "$T/out" 2>&1
+  local all="$(cat "$T/calls" "$T/out")"
+  if print -r -- "$all" | grep -qE -- "$4" && { [[ -z $5 ]] || ! print -r -- "$all" | grep -qE -- "$5"; }
+  then print "ok    $1"; (( pass++ )); else print "FAIL  $1\n$all"; (( bad++ )); fi
+}
+state() { [[ $2 == yes ]] && x="-e" || x="! -e"; if eval "[[ $x \"$S/$1\" ]]"; then print "ok      state $1: $2"; (( pass++ )); else print "FAIL    state $1 should be: $2"; (( bad++ )); fi }
+
+CLICK="Stay in Wi-Fi" t "stay ejects drives, keeps NAS" "" "" "Ejected /dev/disk4 \(Data, Time Machine\)" "unmount"
+state away no
+CLICK="" t "cancel changes nothing" "" "" "Cancelled" "CALL (diskutil|tmutil)"
+CLICK="Leaving home" t "leave disconnects NAS and drives" "" "" "Ejected: Data, Time Machine \| Disconnected: SHARE \| +\| Safe to unplug and leave"
+state away yes; state lock no
+t "reconnect right after leaving keeps NAS off" "NAS=0 USB=0 APPS=1" "reconnect" "" "osascript mount"
+state away yes
+t "reconnect back at the dock connects NAS" "NAS=0 APPS=1" "reconnect" "osascript mount smb://user@nas.test/SHARE"
+state away no
+touch "$S/away"; t "foreign network: no NAS login, away ends" "MAC=11:11:11:11:11:11 NAS=0 USB=0 APPS=1" "reconnect" "" "osascript mount"
+state away no
+t "home again connects NAS without dock" "NAS=0 USB=0 APPS=1" "reconnect" "osascript mount"
+t "NAS already connected: nothing to do" "APPS=1" "reconnect" "" "CALL"
+t "offline" "NET=0 WIFI=0" "reconnect" "" "CALL open"
+state online no
+t "internet back starts cloud apps" "" "reconnect" "CALL open -gj -a Google Drive"
+state online yes
+t "still online: apps are not restarted" "" "reconnect" "" "CALL open"
+CLICK2="" t "leave with transfer, cancel" "TRAFFIC=1" "leave" "Google Drive \(976 KB/s\)" "CALL diskutil"
+CLICK2="Wait" t "leave with transfer, wait" "TRAFFIC=1" "leave" "Safe to unplug and leave"
+CLICK2="Continue anyway" t "leave with transfer, continue" "TRAFFIC=1" "leave" "Safe to unplug and leave"
+t "stay ignores transfers over Wi-Fi" "TRAFFIC=1" "stay" "Safe to unplug" "Still transferring"
+CLICK2="" t "stay with dock network warns about transfers" "TRAFFIC=1 WIRED=1" "stay" "switches to Wi-Fi" "CALL diskutil"
+CLICK2="" t "stay without Wi-Fi warns" "WIFI=0 WIRED=1" "stay" "cuts the internet" "CALL diskutil"
+t "busy drive" "DISK=busy" "stay" "POPUP\[stop\] Do NOT unplug yet"
+t "busy NAS" "NAS=busy" "leave" "do NOT leave yet.*NAS still in use: SHARE"
+t "running backup is stopped first" "TM=1" "stay" "CALL tmutil stopbackup"
+t "dry run" "TM=1" "-n leave" "would disconnect SHARE" "CALL"
+rm -f "$S/away" "$S/online"; mkdir "$S/lock"; t "reconnect waits while undock works" "NAS=0" "reconnect" "" "CALL"
+print "\n$pass passed, $bad failed"
+rm -rf "${T:?}"
+(( bad == 0 ))

@@ -1,161 +1,380 @@
 #!/bin/zsh
-# undock – safely eject external drives and disk images before unplugging the laptop.
-# Network shares (NAS) stay connected unless you click "Disconnect NAS too".
+# undock – leave the docking station without interrupting anything.
 #
-#   undock       eject everything that needs ejecting
-#   undock -n    dry run: only show what would happen
-#   undock -f    force-eject drives that are still busy (risk of data loss!)
-#   undock -h    help
+#   undock              ask: stay in Wi-Fi or leave home?
+#   undock stay         eject USB drives, keep NAS and internet
+#   undock leave        wait for transfers, disconnect NAS, eject USB drives
+#   undock reconnect    bring back NAS and cloud apps (run by the background agent)
+#
+#   -n   dry run: only show what would happen
+#   -f   force-eject drives that are still busy (risk of data loss!)
+#   -h   help
 
 emulate -L zsh
 setopt pipe_fail no_nomatch
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
-DRY=0 FORCE=0
-while getopts "nfh" opt; do
-  case $opt in
-    n) DRY=1 ;;
-    f) FORCE=1 ;;
-    h|*) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+CONFIG="$HOME/.config/undock/config"
+STATE="$HOME/Library/Application Support/undock"
+LOG="$HOME/Library/Logs/undock.log"
+
+# Defaults, overridden by the config file
+HOME_ROUTER=""          # MAC address of the router at home
+NAS_URLS=()             # shares to reconnect at home
+CLOUD_APPS=()           # apps that must run once the internet is back
+BUSY_KBPS=100           # a program above this rate counts as "transferring"
+WAIT_MINUTES=10         # how long "Wait" waits before asking again
+
+DRY=0 FORCE=0 MODE=""
+for arg in "$@"; do
+  case $arg in
+    -n) DRY=1 ;;
+    -f) FORCE=1 ;;
+    stay|leave|reconnect) MODE=$arg ;;
+    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   esac
 done
 
-ok()   { print -P "%F{green}✔%f $*"; }
-info() { print -P "%F{blue}›%f $*"; }
-warn() { print -P "%F{yellow}!%f $*"; }
-err()  { print -P "%F{red}✘%f $*"; }
+ok()   { print -P "%F{green}✔%f ${*//\%/%%}"; }
+info() { print -P "%F{blue}›%f ${*//\%/%%}"; }
+warn() { print -P "%F{yellow}!%f ${*//\%/%%}"; }
+err()  { print -P "%F{red}✘%f ${*//\%/%%}"; }
+log()  { print -r -- "$(date '+%F %T') $*" >> "$LOG"; }
 
-# Mount points of connected network shares.
-nas_mounts() { mount | sed -nE 's/^.* on (.*) \((smbfs|afpfs|nfs|webdav).*$/\1/p'; }
+# ============================================================ windows
 
-# Show a window and print the button that was clicked (empty after 60 s without a click).
-dialog() {   # $1 = message, $2 = icon (note|stop), $3 = optional extra button
-  osascript - "$1" "$2" "$3" 2>/dev/null <<'OSA'
+# Show a window and print the clicked button. The last button is the default.
+# Prints nothing on Cancel, Escape or timeout.
+dialog() {   # $1 = message, $2 = icon (note|caution|stop), $3 = timeout, rest = buttons
+  osascript - "$@" 2>/dev/null <<'OSA'
 on run argv
   set msg to item 1 of argv
-  set extra to item 3 of argv
-  set btns to {"OK"}
-  if extra is not "" then set btns to {extra, "OK"}
-  if item 2 of argv is "stop" then
+  set kind to item 2 of argv
+  set secs to (item 3 of argv) as integer
+  set btns to items 4 thru -1 of argv
+  set def to item -1 of btns
+  if kind is "stop" then
     beep
-    set r to display dialog msg with title "Undock" buttons btns default button "OK" with icon stop giving up after 60
+    set ic to stop
+  else if kind is "caution" then
+    set ic to caution
   else
-    set r to display dialog msg with title "Undock" buttons btns default button "OK" with icon note giving up after 60
+    set ic to note
+  end if
+  if btns contains "Cancel" then
+    set r to display dialog msg with title "Undock" buttons btns default button def cancel button "Cancel" with icon ic giving up after secs
+  else
+    set r to display dialog msg with title "Undock" buttons btns default button def with icon ic giving up after secs
   end if
   return button returned of r
 end run
 OSA
 }
 
-# Disconnect all network shares – only runs after a click on the button.
+# Result window, in the background so the script can finish.
+popup() { dialog "$1" "$2" 60 "OK" >/dev/null 2>&1 &! }
+
+# ============================================================ network
+
+wifi_device() { networksetup -listallhardwareports | awk '/Hardware Port: Wi-Fi/ {getline; print $2; exit}'; }
+
+# Router address of the first active interface. Asks the interface, not the
+# default route, so it also works while a VPN is connected.
+router_ip() {
+  local i r
+  for i in ${(f)"$(ifconfig -l | tr ' ' '\n' | grep '^en')"}; do
+    r=$(ipconfig getoption "$i" router 2>/dev/null)
+    [[ -n $r ]] && { print -r -- "$r"; return 0; }
+  done
+  return 1
+}
+
+# The router is recognised by its MAC address: the name "fritz.box" exists in
+# many other networks too, and the NAS login must not be sent there.
+router_mac() {
+  local ip; ip=$(router_ip) || return 1
+  ping -c 1 -t 1 "$ip" >/dev/null 2>&1
+  arp -n "$ip" 2>/dev/null | awk '$4 ~ /:/ {print tolower($4); exit}'
+}
+
+at_home() { [[ -n $HOME_ROUTER && "$(router_mac)" == "${HOME_ROUTER:l}" ]]; }
+
+# Same check macOS uses; also fails behind a hotel login page.
+online() { curl -s -m 5 http://captive.apple.com/hotspot-detect.html 2>/dev/null | grep -q Success; }
+
+# Network connection that runs through a cable (docking station), if any.
+wired_device() {
+  local i wifi; wifi=$(wifi_device)
+  for i in ${(f)"$(ifconfig -l | tr ' ' '\n' | grep '^en')"}; do
+    [[ $i != $wifi && -n "$(ipconfig getoption "$i" router 2>/dev/null)" ]] && { print -r -- "$i"; return 0; }
+  done
+  return 1
+}
+
+# Programs that are transferring right now, measured over three seconds.
+busy_apps() {
+  nettop -P -L 2 -s 3 -d -x -t external -J bytes_in,bytes_out 2>/dev/null |
+    awk -F, -v limit=$(( BUSY_KBPS * 1024 * 3 )) '
+      /bytes_in/ {n++; next}
+      n == 2 && $2 + $3 > limit {
+        name = $1; sub(/\.[0-9]+$/, "", name)
+        printf "%s (%d KB/s)\n", name, ($2 + $3) / 3072
+      }'
+}
+
+# Returns 0 when nothing is transferring or the user accepts the interruption.
+wait_for_transfers() {   # $1 = why a transfer would be interrupted
+  local busy answer end
+  while true; do
+    busy=$(busy_apps)
+    [[ -z $busy ]] && { ok "No transfers running"; return 0; }
+    warn "Still transferring: ${(j:, :)${(f)busy}}"
+    (( DRY )) && return 0
+    answer=$(dialog "$1"$'\n\n'"Still transferring:"$'\n'"$busy"$'\n\n'"\"Wait\" continues as soon as it is quiet." \
+      caution 120 "Cancel" "Continue anyway" "Wait")
+    case $answer in
+      "Continue anyway") return 0 ;;
+      "Wait")
+        end=$(( SECONDS + WAIT_MINUTES * 60 ))
+        while (( SECONDS < end )) && [[ -n "$(busy_apps)" ]]; do sleep 5; done ;;
+      *) return 1 ;;
+    esac
+  done
+}
+
+# ============================================================ NAS
+
+nas_mounts() { mount | sed -nE 's/^.* on (.*) \((smbfs|afpfs|nfs|webdav).*$/\1/p'; }
+
+disconnected=() nas_busy=()
 disconnect_nas() {
   local mp
-  local -a done_ busy
   for mp in ${(f)"$(nas_mounts)"}; do
-    if diskutil unmount "$mp" >/dev/null 2>&1; then done_+=("${mp:t}"); else busy+=("${mp:t}"); fi
+    [[ -z $mp ]] && continue
+    if (( DRY )); then info "[dry run] would disconnect ${mp:t}"; continue; fi
+    if diskutil unmount "$mp" >/dev/null 2>&1; then
+      ok "Disconnected ${mp:t}"; disconnected+=("${mp:t}")
+    else
+      err "${mp:t} is still in use"; nas_busy+=("${mp:t}")
+    fi
   done
-  if (( ${#busy} )); then
-    dialog "NAS still in use: ${(j:, :)busy}"$'\n\n'"Close its open files, then eject it in Finder." stop ""
-  else
-    dialog "Disconnected: ${(j:, :)done_}" note ""
-  fi
 }
 
-# Result window in the background; offers to disconnect the NAS if one is connected.
-popup() {   # $1 = message, $2 = icon (note|stop)
-  local extra=""
-  [[ $2 == note && -n "$(nas_mounts)" ]] && extra="Disconnect NAS too"
-  {
-    [[ "$(dialog "$1" "$2" "$extra")" == "Disconnect NAS too" ]] && disconnect_nas
-  } >/dev/null 2>&1 &!
+connect_nas() {
+  local url rest host share
+  for url in $NAS_URLS; do
+    rest=${url#*://}; host=${${rest%%/*}##*@}; share=${rest#*/}
+    mount | grep -qF "${host}/${share} on " && continue
+    if (( DRY )); then info "[dry run] would connect $share"; continue; fi
+    nc -z -G 3 "$host" 445 >/dev/null 2>&1 || continue
+    if osascript -e 'on run argv' -e 'with timeout of 60 seconds' -e 'mount volume (item 1 of argv)' \
+         -e 'end timeout' -e 'end run' "$url" >/dev/null 2>&1; then
+      ok "Connected $share"; log "connected $share"
+    else
+      err "Could not connect $share"; log "could not connect $share"
+    fi
+  done
 }
 
-failed=() ejected=()   # names for the result window
+# ============================================================ USB drives
+
+external_disks() { diskutil list external physical 2>/dev/null | awk '/^\/dev\/disk/ {print $1}'; }
+
+# Mount points on a drive, incl. APFS volumes in a synthesized container.
+mounts_on() {   # $1 = /dev/diskN
+  local line dev mp di whole store
+  mount | grep '^/dev/disk' | while IFS= read -r line; do
+    dev=${line%% on *}; mp=${${line#* on }% \(*}
+    di=$(diskutil info "$dev" 2>/dev/null)
+    whole=$(print -r -- "$di" | awk -F': *' '/Part of Whole/ {print $2}')
+    store=$(print -r -- "$di" | awk -F': *' '/APFS Physical Store/ {print $2}')
+    if [[ "/dev/$whole" == "$1" || ( -n $store && "/dev/${store%s[0-9]*}" == "$1" ) ]]; then
+      print -r -- "$mp"
+    fi
+  done
+}
+
+# True while a volume of an external drive is mounted, i.e. docked and not ejected.
+docked() {
+  local disk
+  for disk in ${(f)"$(external_disks)"}; do
+    [[ -n $disk && -n "$(mounts_on "$disk")" ]] && return 0
+  done
+  return 1
+}
+
+failed=() ejected=()
 
 # Retry a few times – Spotlight/fseventsd often hold on for a moment.
 try_eject() {   # $1 = label, $2 = mount point (for lsof), rest = command
-  local label=$1 mp=$2; shift 2
-  if (( DRY )); then info "[dry run] would eject $label"; return 0; fi
-  local i
+  local label=$1 mp=$2 i procs; shift 2
+  if (( DRY )); then info "[dry run] would eject $label"; return 1; fi
   for i in 1 2 3; do
     if "$@" >/dev/null 2>&1; then ok "Ejected $label"; return 0; fi
     sleep 2
   done
   err "Could not eject $label"
   if [[ -n $mp && -d $mp ]]; then
-    local procs=$(lsof -Fc +f -- "$mp" 2>/dev/null | sed -n 's/^c//p' | sort -u | tr '\n' ' ')
+    procs=$(lsof -Fc +f -- "$mp" 2>/dev/null | sed -n 's/^c//p' | sort -u | tr '\n' ' ')
     [[ -n $procs ]] && warn "  in use by: $procs"
   fi
   failed+=("$label")
   return 1
 }
 
-# ------------------------------------------------------------ 1. Time Machine
-if tmutil status 2>/dev/null | grep -q 'Running = 1'; then
+backup_running() { tmutil status 2>/dev/null | grep -q 'Running = 1'; }
+
+stop_backup() {
+  backup_running || return 0
   warn "Time Machine backup in progress – stopping it"
-  if (( DRY )); then
-    info "[dry run] tmutil stopbackup"
+  if (( DRY )); then info "[dry run] tmutil stopbackup"; return 0; fi
+  tmutil stopbackup
+  local i
+  for i in {1..30}; do backup_running || break; sleep 1; done
+  if backup_running; then
+    err "Time Machine won't stop – wait a moment and try again"
+    return 1
+  fi
+  ok "Time Machine backup stopped (resumes next time the drive is connected)"
+}
+
+eject_drives() {
+  local dev disk label
+  local -a mps names force
+  # Disk images first – if one lives on an external drive it would block that drive.
+  for dev in ${(f)"$(hdiutil info 2>/dev/null | awk '/^\/dev\/disk[0-9]+[ \t]/ {print $1}' | sort -u)"}; do
+    [[ -z $dev || ! -e $dev ]] && continue   # already gone with its parent image
+    try_eject "disk image $dev" "" hdiutil detach "$dev" && ejected+=("disk image ${dev:t}")
+  done
+  (( FORCE )) && force=(force)
+  for disk in ${(f)"$(external_disks)"}; do
+    [[ -z $disk ]] && continue
+    mps=(${(f)"$(mounts_on "$disk")"})
+    label="$disk"
+    names=(${mps:t})
+    (( ${#names} )) && label="$disk (${(j:, :)names})"
+    try_eject "$label" "${mps[1]}" diskutil eject $force "$disk" && ejected+=($names)
+  done
+}
+
+# ============================================================ main
+
+[[ -r $CONFIG ]] && source "$CONFIG"
+mkdir -p "$STATE" "${LOG:h}"
+LOCK="$STATE/lock" AWAY="$STATE/away" ONLINE="$STATE/online"
+
+# ------------------------------------------------------------ reconnect (agent)
+if [[ $MODE == reconnect ]]; then
+  # Keep out of the way while undock itself is working (ignore locks of a crashed run).
+  if [[ -d $LOCK ]]; then
+    [[ -n "$(find "$LOCK" -maxdepth 0 -mmin +60)" ]] || exit 0
+    rmdir "$LOCK" 2>/dev/null
+  fi
+
+  # "away" keeps the NAS disconnected after "Leaving home" until the laptop has
+  # really left the network or is back at the docking station.
+  # USB drives and Time Machine need nothing here: macOS mounts them when plugged in.
+  if at_home; then
+    [[ -e $AWAY ]] && docked && rm -f "$AWAY"
+    [[ -e $AWAY ]] || connect_nas
   else
-    tmutil stopbackup
-    for i in {1..30}; do
-      tmutil status 2>/dev/null | grep -q 'Running = 1' || break
-      sleep 1
-    done
-    if tmutil status 2>/dev/null | grep -q 'Running = 1'; then
-      err "Time Machine won't stop – wait a moment and try again"
-      popup "Do NOT unplug yet: Time Machine won't stop. Wait a moment and try again." stop
-      exit 1
+    rm -f "$AWAY"
+  fi
+
+  # Cloud apps resume on their own; only start them if they are not running,
+  # and only when the connection comes back, not every time.
+  if online; then
+    if [[ ! -e $ONLINE ]]; then
+      for app in $CLOUD_APPS; do
+        pgrep -x "$app" >/dev/null && continue
+        if (( DRY )); then info "[dry run] would start $app"; continue; fi
+        open -gj -a "$app" && log "started $app"
+      done
+      (( DRY )) || touch "$ONLINE"
     fi
-    ok "Time Machine backup stopped (resumes next time the drive is connected)"
+  else
+    (( DRY )) || rm -f "$ONLINE"
+  fi
+  exit 0
+fi
+
+# ------------------------------------------------------------ stay or leave?
+if [[ -z $MODE ]]; then
+  if (( DRY )); then
+    MODE=stay
+  else
+    case "$(dialog "Where are you going?"$'\n\n'"Stay in Wi-Fi: ejects the USB drives."$'\n'"Leaving home: also waits for transfers and disconnects the NAS." \
+              note 120 "Cancel" "Leaving home" "Stay in Wi-Fi")" in
+      "Stay in Wi-Fi") MODE=stay ;;
+      "Leaving home")  MODE=leave ;;
+      *) info "Cancelled – nothing was changed."; exit 0 ;;
+    esac
   fi
 fi
 
-# ------------------------------------------------------------ 2. Disk images
-# Detach images first – if one lives on an external drive it would block that drive.
-for dev in ${(f)"$(hdiutil info 2>/dev/null | awk '/^\/dev\/disk[0-9]+[ \t]/ {print $1}' | sort -u)"}; do
-  [[ -z $dev || ! -e $dev ]] && continue   # already gone with its parent image
-  try_eject "disk image $dev" "" hdiutil detach "$dev" && ejected+=("disk image ${dev:t}")
-done
+if (( ! DRY )); then
+  mkdir "$LOCK" 2>/dev/null || touch "$LOCK"
+  trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+fi
 
-# ------------------------------------------------------------ 3. External drives
-disks=(${(f)"$(diskutil list external physical 2>/dev/null | awk '/^\/dev\/disk/ {print $1}')"})
-for disk in $disks; do
-  [[ -z $disk ]] && continue
-  # Find mounted volumes on this drive (incl. APFS volumes in a synthesized container)
-  vols=() mps=()
-  while IFS= read -r line; do
-    dev=${line%% on *}; mp=${${line#* on }% \(*}
-    di=$(diskutil info "$dev" 2>/dev/null)
-    whole=$(print -r -- "$di" | awk -F': *' '/Part of Whole/ {print $2}')
-    store=$(print -r -- "$di" | awk -F': *' '/APFS Physical Store/ {print $2}')
-    if [[ "/dev/$whole" == "$disk" || ( -n $store && "/dev/${store%s[0-9]*}" == "$disk" ) ]]; then
-      mps+=("$mp"); vols+=("${mp:t}")
-    fi
-  done < <(mount | grep '^/dev/disk')
-  label="$disk"
-  (( ${#vols} )) && label="$disk (${(j:, :)vols})"
-  if (( FORCE )); then
-    try_eject "$label" "${mps[1]}" diskutil eject force "$disk" && ejected+=($vols)
+# ------------------------------------------------------------ protect running transfers
+cancel() { info "Cancelled – nothing was changed."; exit 0; }
+
+if [[ $MODE == leave ]]; then
+  wait_for_transfers "You are about to leave the network." || cancel
+elif wired_device >/dev/null; then
+  # Unplugging cuts the cable network of the docking station.
+  if [[ -n "$(ipconfig getifaddr "$(wifi_device)" 2>/dev/null)" ]]; then
+    wait_for_transfers "The network cable of the docking station is in use. The Mac switches to Wi-Fi when you unplug." || cancel
   else
-    try_eject "$label" "${mps[1]}" diskutil eject "$disk" && ejected+=($vols)
+    warn "Wi-Fi is not connected – unplugging cuts the internet"
+    if (( ! DRY )); then
+      [[ "$(dialog "Wi-Fi is not connected. Unplugging the docking station cuts the internet." \
+            caution 120 "Continue anyway" "Cancel")" == "Continue anyway" ]] || cancel
+    fi
   fi
-done
+fi
 
-# ------------------------------------------------------------ Result
+# ------------------------------------------------------------ disconnect
+if ! stop_backup; then
+  popup "Do NOT unplug yet: Time Machine won't stop. Wait a moment and try again." stop
+  exit 1
+fi
+if [[ $MODE == leave ]]; then
+  (( DRY )) || touch "$AWAY"
+  disconnect_nas
+fi
+eject_drives
+
+# ------------------------------------------------------------ result
 print
 if (( DRY )); then
-  info "Dry run finished – nothing was ejected."
-elif (( ${#failed} )); then
-  err "Not ejected: ${(j:, :)failed}"
+  info "Dry run ($MODE) finished – nothing was changed."
+  exit 0
+fi
+
+lines=()
+(( ${#ejected} ))      && lines+=("Ejected: ${(j:, :)ejected}")
+(( ${#disconnected} )) && lines+=("Disconnected: ${(j:, :)disconnected}")
+(( ${#failed} ))       && lines+=("Not ejected: ${(j:, :)failed}")
+(( ${#nas_busy} ))     && lines+=("NAS still in use: ${(j:, :)nas_busy}")
+(( ${#lines} ))        || lines+=("Nothing was connected any more.")
+summary="${(F)lines}"
+log "$MODE: ${(j:; :)lines}"
+
+if (( ${#failed} )); then
+  err "$summary"
   warn "Quit the apps listed above and run again – or use 'undock -f' (risk of data loss)."
-  popup "Do NOT unplug yet. Not ejected: ${(j:, :)failed}" stop
+  popup "Do NOT unplug yet."$'\n\n'"$summary" stop
   exit 1
-elif (( ${#ejected} )); then
-  ok "Ejected: ${(j:, :)ejected} – safe to unplug."
-  popup "Ejected: ${(j:, :)ejected}"$'\n\n'"Safe to unplug." note
-elif (( ${#disks} == 0 )); then
-  ok "No external drives connected – safe to unplug."
-  popup "No external drives connected – safe to unplug." note
+elif (( ${#nas_busy} )); then
+  err "$summary"
+  popup "You can unplug, but do NOT leave yet."$'\n\n'"$summary"$'\n\n'"Close the open files on the NAS and try again." stop
+  exit 1
+elif [[ $MODE == leave ]]; then
+  ok "$summary"; ok "Safe to unplug and leave."
+  popup "$summary"$'\n\n'"Safe to unplug and leave." note
 else
-  ok "Nothing was mounted any more – safe to unplug."
-  popup "Nothing was mounted any more – safe to unplug." note
+  ok "$summary"; ok "Safe to unplug."
+  popup "$summary"$'\n\n'"Safe to unplug. NAS and internet stay connected." note
 fi
