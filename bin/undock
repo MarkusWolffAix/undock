@@ -1,0 +1,161 @@
+#!/bin/zsh
+# undock – safely eject external drives and disk images before unplugging the laptop.
+# Network shares (NAS) stay connected unless you click "Disconnect NAS too".
+#
+#   undock       eject everything that needs ejecting
+#   undock -n    dry run: only show what would happen
+#   undock -f    force-eject drives that are still busy (risk of data loss!)
+#   undock -h    help
+
+emulate -L zsh
+setopt pipe_fail no_nomatch
+
+DRY=0 FORCE=0
+while getopts "nfh" opt; do
+  case $opt in
+    n) DRY=1 ;;
+    f) FORCE=1 ;;
+    h|*) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+
+ok()   { print -P "%F{green}✔%f $*"; }
+info() { print -P "%F{blue}›%f $*"; }
+warn() { print -P "%F{yellow}!%f $*"; }
+err()  { print -P "%F{red}✘%f $*"; }
+
+# Mount points of connected network shares.
+nas_mounts() { mount | sed -nE 's/^.* on (.*) \((smbfs|afpfs|nfs|webdav).*$/\1/p'; }
+
+# Show a window and print the button that was clicked (empty after 60 s without a click).
+dialog() {   # $1 = message, $2 = icon (note|stop), $3 = optional extra button
+  osascript - "$1" "$2" "$3" 2>/dev/null <<'OSA'
+on run argv
+  set msg to item 1 of argv
+  set extra to item 3 of argv
+  set btns to {"OK"}
+  if extra is not "" then set btns to {extra, "OK"}
+  if item 2 of argv is "stop" then
+    beep
+    set r to display dialog msg with title "Undock" buttons btns default button "OK" with icon stop giving up after 60
+  else
+    set r to display dialog msg with title "Undock" buttons btns default button "OK" with icon note giving up after 60
+  end if
+  return button returned of r
+end run
+OSA
+}
+
+# Disconnect all network shares – only runs after a click on the button.
+disconnect_nas() {
+  local mp
+  local -a done_ busy
+  for mp in ${(f)"$(nas_mounts)"}; do
+    if diskutil unmount "$mp" >/dev/null 2>&1; then done_+=("${mp:t}"); else busy+=("${mp:t}"); fi
+  done
+  if (( ${#busy} )); then
+    dialog "NAS still in use: ${(j:, :)busy}"$'\n\n'"Close its open files, then eject it in Finder." stop ""
+  else
+    dialog "Disconnected: ${(j:, :)done_}" note ""
+  fi
+}
+
+# Result window in the background; offers to disconnect the NAS if one is connected.
+popup() {   # $1 = message, $2 = icon (note|stop)
+  local extra=""
+  [[ $2 == note && -n "$(nas_mounts)" ]] && extra="Disconnect NAS too"
+  {
+    [[ "$(dialog "$1" "$2" "$extra")" == "Disconnect NAS too" ]] && disconnect_nas
+  } >/dev/null 2>&1 &!
+}
+
+failed=() ejected=()   # names for the result window
+
+# Retry a few times – Spotlight/fseventsd often hold on for a moment.
+try_eject() {   # $1 = label, $2 = mount point (for lsof), rest = command
+  local label=$1 mp=$2; shift 2
+  if (( DRY )); then info "[dry run] would eject $label"; return 0; fi
+  local i
+  for i in 1 2 3; do
+    if "$@" >/dev/null 2>&1; then ok "Ejected $label"; return 0; fi
+    sleep 2
+  done
+  err "Could not eject $label"
+  if [[ -n $mp && -d $mp ]]; then
+    local procs=$(lsof -Fc +f -- "$mp" 2>/dev/null | sed -n 's/^c//p' | sort -u | tr '\n' ' ')
+    [[ -n $procs ]] && warn "  in use by: $procs"
+  fi
+  failed+=("$label")
+  return 1
+}
+
+# ------------------------------------------------------------ 1. Time Machine
+if tmutil status 2>/dev/null | grep -q 'Running = 1'; then
+  warn "Time Machine backup in progress – stopping it"
+  if (( DRY )); then
+    info "[dry run] tmutil stopbackup"
+  else
+    tmutil stopbackup
+    for i in {1..30}; do
+      tmutil status 2>/dev/null | grep -q 'Running = 1' || break
+      sleep 1
+    done
+    if tmutil status 2>/dev/null | grep -q 'Running = 1'; then
+      err "Time Machine won't stop – wait a moment and try again"
+      popup "Do NOT unplug yet: Time Machine won't stop. Wait a moment and try again." stop
+      exit 1
+    fi
+    ok "Time Machine backup stopped (resumes next time the drive is connected)"
+  fi
+fi
+
+# ------------------------------------------------------------ 2. Disk images
+# Detach images first – if one lives on an external drive it would block that drive.
+for dev in ${(f)"$(hdiutil info 2>/dev/null | awk '/^\/dev\/disk[0-9]+[ \t]/ {print $1}' | sort -u)"}; do
+  [[ -z $dev || ! -e $dev ]] && continue   # already gone with its parent image
+  try_eject "disk image $dev" "" hdiutil detach "$dev" && ejected+=("disk image ${dev:t}")
+done
+
+# ------------------------------------------------------------ 3. External drives
+disks=(${(f)"$(diskutil list external physical 2>/dev/null | awk '/^\/dev\/disk/ {print $1}')"})
+for disk in $disks; do
+  [[ -z $disk ]] && continue
+  # Find mounted volumes on this drive (incl. APFS volumes in a synthesized container)
+  vols=() mps=()
+  while IFS= read -r line; do
+    dev=${line%% on *}; mp=${${line#* on }% \(*}
+    di=$(diskutil info "$dev" 2>/dev/null)
+    whole=$(print -r -- "$di" | awk -F': *' '/Part of Whole/ {print $2}')
+    store=$(print -r -- "$di" | awk -F': *' '/APFS Physical Store/ {print $2}')
+    if [[ "/dev/$whole" == "$disk" || ( -n $store && "/dev/${store%s[0-9]*}" == "$disk" ) ]]; then
+      mps+=("$mp"); vols+=("${mp:t}")
+    fi
+  done < <(mount | grep '^/dev/disk')
+  label="$disk"
+  (( ${#vols} )) && label="$disk (${(j:, :)vols})"
+  if (( FORCE )); then
+    try_eject "$label" "${mps[1]}" diskutil eject force "$disk" && ejected+=($vols)
+  else
+    try_eject "$label" "${mps[1]}" diskutil eject "$disk" && ejected+=($vols)
+  fi
+done
+
+# ------------------------------------------------------------ Result
+print
+if (( DRY )); then
+  info "Dry run finished – nothing was ejected."
+elif (( ${#failed} )); then
+  err "Not ejected: ${(j:, :)failed}"
+  warn "Quit the apps listed above and run again – or use 'undock -f' (risk of data loss)."
+  popup "Do NOT unplug yet. Not ejected: ${(j:, :)failed}" stop
+  exit 1
+elif (( ${#ejected} )); then
+  ok "Ejected: ${(j:, :)ejected} – safe to unplug."
+  popup "Ejected: ${(j:, :)ejected}"$'\n\n'"Safe to unplug." note
+elif (( ${#disks} == 0 )); then
+  ok "No external drives connected – safe to unplug."
+  popup "No external drives connected – safe to unplug." note
+else
+  ok "Nothing was mounted any more – safe to unplug."
+  popup "Nothing was mounted any more – safe to unplug." note
+fi
