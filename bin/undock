@@ -50,14 +50,14 @@ dialog() {   # $1 = message, $2 = icon (note|caution|stop), $3 = timeout, rest =
   out=$(osascript - "$@" 2>"$errf" <<'OSA'
 on run argv
   set msg to item 1 of argv
-  set kind to item 2 of argv
+  set iconName to item 2 of argv
   set secs to (item 3 of argv) as integer
   set btns to items 4 thru -1 of argv
   set def to item -1 of btns
-  if kind is "stop" then
+  if iconName is "stop" then
     beep
     set ic to stop
-  else if kind is "caution" then
+  else if iconName is "caution" then
     set ic to caution
   else
     set ic to note
