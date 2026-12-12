@@ -46,7 +46,7 @@ At home, connect your NAS shares in Finder (Go › Connect to Server) and let ma
 the password in the keychain. Then:
 
 ```sh
-git clone https://github.com/OWNER/undock.git
+git clone https://github.com/MarkusWolffAix/undock.git
 cd undock
 ./install.sh
 ```
@@ -105,3 +105,7 @@ and add a test for new behaviour.
 
 MIT – see [LICENSE](LICENSE). undock ejects drives and disconnects shares; it is
 provided as is, without warranty of any kind. Keep backups.
+
+---
+
+Published by GURU Wisdom GmbH, Aachen – [Imprint](https://guru-wisdom.de/impressum)
