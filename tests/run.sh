@@ -23,7 +23,9 @@ curl() { [[ $NET == 0 ]] || print Success; }
 nettop() { print ",bytes_in,bytes_out,\nx.1,9999999,0,\n,bytes_in,bytes_out,\nidle.2,10,10,"
   [[ $TRAFFIC == 1 && ! -e $T/quiet ]] && print "Google Drive.3,3000000,0,"; [[ $CLICK2 == Wait ]] && touch "$T/quiet"; return 0; }
 mount() { [[ $USB == 0 || -e $T/ejected ]] || print -l "/dev/disk5s1 on /Volumes/Data (apfs, local)" "/dev/disk5s3 on /Volumes/Time Machine (apfs, local)"
-  [[ $NAS == 0 || -e $T/nasgone ]] || print "//user@nas.test/SHARE on /Volumes/SHARE (smbfs, nodev)"; }
+  [[ $NAS == 0 || -e $T/nasgone ]] || print "//user@nas.test/SHARE on /Volumes/SHARE (smbfs, nodev)"
+  [[ $EXTRA == 1 ]] && print -l "ftp://user@nas.test/ on /Volumes/nas.test (nfs, read-only)" "nas.test:/export on /Volumes/export (nfs)"
+  return 0; }
 diskutil() { case $1 in
   list) print "/dev/disk4 (external, physical):" ;;
   info) print "   Part of Whole:   disk5\n   APFS Physical Store:   disk4s1" ;;
@@ -80,6 +82,24 @@ t "busy NAS" "NAS=busy" "leave" "do NOT leave yet.*NAS still in use: SHARE"
 t "running backup is stopped first" "TM=1" "stay" "CALL tmutil stopbackup"
 t "dry run" "TM=1" "-n leave" "would disconnect SHARE" "CALL"
 rm -f "$S/away" "$S/online"; mkdir "$S/lock"; t "reconnect waits while undock works" "NAS=0" "reconnect" "" "CALL"
+rmdir "$S/lock"
+
+# setup
+C="$HOME/.config/undock/config"
+has() { if grep -qE -- "$2" "$C"; then print "ok      config: $1"; (( pass++ )); else print "FAIL    config: $1\n$(cat "$C")"; (( bad++ )); fi }
+t "setup dry run saves nothing" "MAC=11:11:11:11:11:11" "setup -n" "Home routers: +aa:bb:cc:dd:ee:ff, 11:11:11:11:11:11"
+has "unchanged after dry run" '^HOME_ROUTER="aa:bb'
+t "setup at a second place adds its router" "MAC=11:11:11:11:11:11" "setup -y" "Saved"
+has "both routers" "^HOME_ROUTERS=\('aa:bb:cc:dd:ee:ff' '11:11:11:11:11:11'\)$"
+has "share kept" "^NAS_URLS=\('smb://user@nas.test/SHARE'\)$"
+has "cloud apps kept" "^CLOUD_APPS=\('OneDrive' 'Google Drive'\)$"
+[[ -e $C.bak ]] && { print "ok      backup of old settings"; (( pass++ )); } || { print "FAIL    no backup"; (( bad++ )); }
+t "second place counts as home" "MAC=11:11:11:11:11:11 NAS=0 USB=0 APPS=1" "reconnect" "osascript mount smb://user@nas.test/SHARE"
+rm -f "$C" "$C.bak"
+t "first setup detects router and shares" "EXTRA=1" "setup -y" "Saved"
+has "router" "^HOME_ROUTERS=\('aa:bb:cc:dd:ee:ff'\)$"
+has "SMB and NFS shares, no FTP" "^NAS_URLS=\('smb://user@nas.test/SHARE' 'nfs://nas.test/export'\)$"
+t "setup without network warns" "WIFI=0" "setup -n" "No router found"
 print "\n$pass passed, $bad failed"
 rm -rf "${T:?}"
 (( bad == 0 ))

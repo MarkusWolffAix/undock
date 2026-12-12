@@ -5,9 +5,11 @@
 #   undock stay         eject USB drives, keep NAS and internet
 #   undock leave        wait for transfers, disconnect NAS, eject USB drives
 #   undock reconnect    bring back NAS and cloud apps (run by the background agent)
+#   undock setup        remember this network as home, and the NAS shares connected now
 #
 #   -n   dry run: only show what would happen
 #   -f   force-eject drives that are still busy (risk of data loss!)
+#   -y   setup: save without asking
 #   -h   help
 
 emulate -L zsh
@@ -19,19 +21,24 @@ STATE="$HOME/Library/Application Support/undock"
 LOG="$HOME/Library/Logs/undock.log"
 
 # Defaults, overridden by the config file
-HOME_ROUTER=""          # MAC address of the router at home
+HOME_ROUTERS=()         # MAC addresses of the routers at home (one per location)
 NAS_URLS=()             # shares to reconnect at home
 CLOUD_APPS=()           # apps that must run once the internet is back
 BUSY_KBPS=100           # a program above this rate counts as "transferring"
 WAIT_MINUTES=10         # how long "Wait" waits before asking again
 
-DRY=0 FORCE=0 MODE=""
+# Cloud apps that setup looks for.
+KNOWN_CLOUD_APPS=("OneDrive" "Google Drive" "Dropbox" "Box" "pCloud Drive" "Proton Drive"
+                  "Synology Drive Client" "Nextcloud" "MEGAsync" "Tresorit")
+
+DRY=0 FORCE=0 YES=0 MODE=""
 for arg in "$@"; do
   case $arg in
     -n) DRY=1 ;;
     -f) FORCE=1 ;;
-    stay|leave|reconnect) MODE=$arg ;;
-    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -y) YES=1 ;;
+    stay|leave|reconnect|setup) MODE=$arg ;;
+    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   esac
 done
 
@@ -95,15 +102,18 @@ router_ip() {
   return 1
 }
 
-# The router is recognised by its MAC address: the name "fritz.box" exists in
-# many other networks too, and the NAS login must not be sent there.
+# The router is recognised by its MAC address: names like "fritz.box" or
+# "nas.local" exist in many other networks too, and the NAS login must not be sent there.
 router_mac() {
   local ip; ip=$(router_ip) || return 1
   ping -c 1 -t 1 "$ip" >/dev/null 2>&1
   arp -n "$ip" 2>/dev/null | awk '$4 ~ /:/ {print tolower($4); exit}'
 }
 
-at_home() { [[ -n $HOME_ROUTER && "$(router_mac)" == "${HOME_ROUTER:l}" ]]; }
+at_home() {
+  local mac; mac=$(router_mac) || return 1
+  [[ -n $mac && ${${HOME_ROUTERS:l}[(Ie)$mac]} -gt 0 ]]
+}
 
 # Same check macOS uses; also fails behind a hotel login page.
 online() { curl -s -m 5 http://captive.apple.com/hotspot-detect.html 2>/dev/null | grep -q Success; }
@@ -152,6 +162,13 @@ wait_for_transfers() {   # $1 = why a transfer would be interrupted
 
 nas_mounts() { mount | sed -nE 's/^.* on (.*) \((smbfs|afpfs|nfs|webdav).*$/\1/p'; }
 
+# Mounted shares as URLs, for setup. Passwords are never part of them.
+nas_urls_mounted() {
+  mount | sed -nE -e '\|^[a-z]+://|d' \
+                  -e 's|^//([^ ]+) on .* \(smbfs.*$|smb://\1|p' \
+                  -e 's|^([^/ ][^: ]*):(/[^ ]*) on .* \(nfs.*$|nfs://\1\2|p'
+}
+
 disconnected=() nas_busy=()
 disconnect_nas() {
   local mp
@@ -167,12 +184,15 @@ disconnect_nas() {
 }
 
 connect_nas() {
-  local url rest host share
+  local url rest host share port
   for url in $NAS_URLS; do
     rest=${url#*://}; host=${${rest%%/*}##*@}; share=${rest#*/}
     mount | grep -qF "${host}/${share} on " && continue
     if (( DRY )); then info "[dry run] would connect $share"; continue; fi
-    nc -z -G 3 "$host" 445 >/dev/null 2>&1 || continue
+    case $url in
+      smb://*) port=445 ;; afp://*) port=548 ;; nfs://*) port=2049 ;; *) port="" ;;
+    esac
+    [[ -z $port ]] || nc -z -G 3 "$host" $port >/dev/null 2>&1 || continue
     if osascript -e 'on run argv' -e 'with timeout of 60 seconds' -e 'mount volume (item 1 of argv)' \
          -e 'end timeout' -e 'end run' "$url" >/dev/null 2>&1; then
       ok "Connected $share"; log "connected $share"
@@ -266,7 +286,50 @@ eject_drives() {
 # ============================================================ main
 
 [[ -r $CONFIG ]] && source "$CONFIG"
+[[ -n $HOME_ROUTER ]] && HOME_ROUTERS+=("$HOME_ROUTER")   # settings of version 1
 mkdir -p "$STATE" "${LOG:h}"
+
+# ------------------------------------------------------------ setup
+# Adds the current router and the mounted shares to what is already saved,
+# so running it at a second place adds that place too.
+if [[ $MODE == setup ]]; then
+  routers=($HOME_ROUTERS) urls=($NAS_URLS) apps=($CLOUD_APPS)
+  if mac=$(router_mac) && [[ -n $mac ]]; then
+    routers=(${(u)routers:l} $mac); routers=(${(u)routers})
+  else
+    warn "No router found – connect to your home network and run 'undock setup' again."
+  fi
+  urls=(${(u)urls} ${(f)"$(nas_urls_mounted)"}); urls=(${(u)urls})
+  if [[ ! -e $CONFIG ]]; then
+    for a in $KNOWN_CLOUD_APPS; do
+      [[ -d "/Applications/$a.app" || -d "$HOME/Applications/$a.app" ]] && apps+=("$a")
+    done
+  fi
+  info "Home routers:  ${(j:, :)routers:-none}"
+  info "NAS shares:    ${(j:, :)urls:-none (connect them in Finder first, then run setup again)}"
+  info "Cloud apps:    ${(j:, :)apps:-none}"
+  (( DRY )) && { info "Dry run – nothing was saved."; exit 0; }
+  if (( ! YES )) && [[ -t 0 ]]; then
+    read -q "?Save to $CONFIG? [y/N] " || { print; info "Nothing was saved."; exit 0; }
+    print
+  fi
+  mkdir -p "${CONFIG:h}"
+  [[ -e $CONFIG ]] && cp -p "$CONFIG" "$CONFIG.bak"
+  {
+    print '# undock settings – edit freely, or run "undock setup" again to add a place or share.'
+    print '# MAC addresses of the routers at home. The NAS is only connected behind one of them.'
+    print -r -- "HOME_ROUTERS=(${(j: :)${(@qq)routers}})"
+    print '# Shares to connect at home. Passwords stay in the macOS keychain.'
+    print -r -- "NAS_URLS=(${(j: :)${(@qq)urls}})"
+    print '# Apps that must run once the internet is back.'
+    print -r -- "CLOUD_APPS=(${(j: :)${(@qq)apps}})"
+    print -r -- "BUSY_KBPS=$BUSY_KBPS"
+    print -r -- "WAIT_MINUTES=$WAIT_MINUTES"
+  } > "$CONFIG"
+  chmod 600 "$CONFIG"
+  ok "Saved $CONFIG"
+  exit 0
+fi
 LOCK="$STATE/lock" AWAY="$STATE/away" ONLINE="$STATE/online"
 
 # ------------------------------------------------------------ reconnect (agent)
