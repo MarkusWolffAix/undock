@@ -46,7 +46,8 @@ log()  { print -r -- "$(date '+%F %T') $*" >> "$LOG"; }
 # Show a window and print the clicked button. The last button is the default.
 # Prints nothing on Cancel, Escape or timeout.
 dialog() {   # $1 = message, $2 = icon (note|caution|stop), $3 = timeout, rest = buttons
-  osascript - "$@" 2>/dev/null <<'OSA'
+  local out errf=$(mktemp)
+  out=$(osascript - "$@" 2>"$errf" <<'OSA'
 on run argv
   set msg to item 1 of argv
   set kind to item 2 of argv
@@ -69,6 +70,11 @@ on run argv
   return button returned of r
 end run
 OSA
+)
+  # Cancel (-128) is a normal answer; anything else means the window could not open.
+  [[ -s $errf ]] && ! grep -q -- '-128' "$errf" && log "window failed: $(tr '\n' ' ' < "$errf")"
+  rm -f "$errf"
+  print -r -- "$out"
 }
 
 # Result window, in the background so the script can finish.
