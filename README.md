@@ -51,8 +51,13 @@ cd undock
 ./install.sh
 ```
 
-The installer puts `undock` in `~/bin`, adds the Quick Action and the shortcut, detects
-your home router, the connected NAS shares and installed cloud apps, and starts the agent.
+The installer puts `undock` in `~/.local/bin`, adds the Quick Action and the shortcut,
+detects your home router, the connected NAS shares and installed cloud apps, and starts
+the agent. No admin password is needed.
+
+Another folder: `./install.sh --bin /usr/local/bin`. The Quick Action and the agent always
+use the folder you chose. To type `undock` in Terminal, the folder must be in your `PATH`;
+the installer tells you the line for `~/.zshrc` if it is not.
 
 - Settings: `~/.config/undock/config` (plain text, edit freely)
 - Log: `~/Library/Logs/undock.log`
@@ -83,10 +88,12 @@ share URLs (with user name) and app names.
 ## Tests
 
 ```sh
-tests/run.sh
+tests/run.sh        # undock itself, with simulated drives, NAS and network
+tests/install.sh    # install and uninstall, in a throw-away home folder
 ```
 
-Uses simulated drives, NAS and network, and refuses to run without the simulation.
+Both refuse to run if the simulation is not active, so they never touch real drives or
+settings.
 
 ## Known limits
 
@@ -94,11 +101,10 @@ Uses simulated drives, NAS and network, and refuses to run without the simulatio
   Files a cloud app has queued but is not sending are not detected; they are sent when
   the internet is back.
 - Only cloud apps that run as a normal app are restarted. iCloud Drive needs nothing.
-- The Quick Action expects `undock` in `~/bin`.
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `tests/run.sh` before sending a change,
+Issues and pull requests are welcome. Please run both tests before sending a change,
 and add a test for new behaviour.
 
 ## License

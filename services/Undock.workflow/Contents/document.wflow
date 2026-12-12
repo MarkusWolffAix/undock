@@ -59,7 +59,7 @@
 				<key>ActionParameters</key>
 				<dict>
 					<key>COMMAND_STRING</key>
-					<string>"$HOME/bin/undock" &lt;/dev/null &gt;/dev/null 2&gt;&amp;1 &amp;!</string>
+					<string>"@UNDOCK@" &lt;/dev/null &gt;/dev/null 2&gt;&amp;1 &amp;!</string>
 					<key>CheckedForUserDefaultShell</key>
 					<true/>
 					<key>inputMethod</key>

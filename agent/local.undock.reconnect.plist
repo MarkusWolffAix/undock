@@ -6,9 +6,9 @@
     <string>local.undock.reconnect</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/zsh</string>
-        <string>-c</string>
-        <string>exec "$HOME/bin/undock" reconnect</string>
+        <!-- install.sh puts the path of the installed script here -->
+        <string>@UNDOCK@</string>
+        <string>reconnect</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
