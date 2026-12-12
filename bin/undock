@@ -4,6 +4,7 @@
 #   undock              ask: stay in Wi-Fi or leave home?
 #   undock stay         eject USB drives, keep NAS and internet
 #   undock leave        wait for transfers, disconnect NAS, eject USB drives
+#   undock redock       not leaving after all: mount the drives again, reconnect the NAS
 #   undock reconnect    bring back NAS and cloud apps (run by the background agent)
 #   undock setup        remember this network as home, and the NAS shares connected now
 #
@@ -15,6 +16,7 @@
 emulate -L zsh
 setopt pipe_fail no_nomatch
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
+SELF=${0:A}             # this script, for the Reconnect button
 
 CONFIG="$HOME/.config/undock/config"
 STATE="$HOME/Library/Application Support/undock"
@@ -37,8 +39,8 @@ for arg in "$@"; do
     -n) DRY=1 ;;
     -f) FORCE=1 ;;
     -y) YES=1 ;;
-    stay|leave|reconnect|setup) MODE=$arg ;;
-    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    stay|leave|redock|reconnect|setup) MODE=$arg ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   esac
 done
 
@@ -85,7 +87,14 @@ OSA
 }
 
 # Result window, in the background so the script can finish.
-popup() { dialog "$1" "$2" 60 "OK" >/dev/null 2>&1 &! }
+# With "offer", it has a Reconnect button for when you are not leaving after all.
+popup() {   # $1 = message, $2 = icon, $3 = offer (optional)
+  if [[ $3 == offer ]]; then
+    { [[ "$(dialog "$1" "$2" 60 "Reconnect" "OK")" == Reconnect ]] && "$SELF" redock; } >/dev/null 2>&1 &!
+  else
+    dialog "$1" "$2" 60 "OK" >/dev/null 2>&1 &!
+  fi
+}
 
 # ============================================================ network
 
@@ -183,6 +192,7 @@ disconnect_nas() {
   done
 }
 
+connected=()
 connect_nas() {
   local url rest host share port
   for url in $NAS_URLS; do
@@ -195,7 +205,7 @@ connect_nas() {
     [[ -z $port ]] || nc -z -G 3 "$host" $port >/dev/null 2>&1 || continue
     if osascript -e 'on run argv' -e 'with timeout of 60 seconds' -e 'mount volume (item 1 of argv)' \
          -e 'end timeout' -e 'end run' "$url" >/dev/null 2>&1; then
-      ok "Connected $share"; log "connected $share"
+      ok "Connected $share"; log "connected $share"; connected+=("$share")
     else
       err "Could not connect $share"; log "could not connect $share"
     fi
@@ -227,6 +237,30 @@ docked() {
     [[ -n $disk && -n "$(mounts_on "$disk")" ]] && return 0
   done
   return 1
+}
+
+# Ejected drives stay known to macOS while the cable is plugged in, so they can be
+# mounted again. Encrypted volumes stay locked until the cable is plugged in again.
+mounted=() not_mounted=() locked=()
+mount_drives() {
+  local disk c rc
+  local -a now
+  for disk in ${(f)"$(external_disks)"}; do
+    [[ -z $disk || -n "$(mounts_on "$disk")" ]] && continue
+    if (( DRY )); then info "[dry run] would mount $disk"; continue; fi
+    diskutil mountDisk "$disk" >/dev/null 2>&1; rc=$?
+    now=(${${(f)"$(mounts_on "$disk")"}:t})
+    mounted+=($now)
+    (( rc && ! ${#now} )) && not_mounted+=("$disk")
+    for c in ${(f)"$(diskutil list "$disk" 2>/dev/null | sed -nE 's/.*Container (disk[0-9]+).*/\1/p')"}; do
+      locked+=(${(f)"$(diskutil apfs list "$c" 2>/dev/null | awk -F': *' '
+        /Name:/ {n = $2; sub(/ \(Case-.*$/, "", n)}
+        /FileVault:.*\(Locked\)/ {print n}')"})
+    done
+  done
+  (( ${#mounted} )) && ok "Mounted ${(j:, :)mounted}"
+  (( ${#locked} )) && warn "Still locked (encrypted): ${(j:, :)locked}"
+  return 0
 }
 
 failed=() ejected=()
@@ -367,6 +401,38 @@ if [[ $MODE == reconnect ]]; then
   exit 0
 fi
 
+# ------------------------------------------------------------ not leaving after all?
+# Pressing the shortcut again while everything is ejected offers to bring it back.
+if [[ -z $MODE ]] && (( ! DRY )) && ! docked && [[ -n "$(external_disks)" || -e $AWAY ]]; then
+  case "$(dialog "The drives are already ejected."$'\n\n'"Not leaving after all? Reconnect mounts them again and reconnects the NAS." \
+            note 120 "Cancel" "Eject again" "Reconnect")" in
+    "Reconnect")   MODE=redock ;;
+    "Eject again") ;;
+    *) info "Cancelled – nothing was changed."; exit 0 ;;
+  esac
+fi
+
+if [[ $MODE == redock ]]; then
+  if (( ! DRY )); then
+    mkdir "$LOCK" 2>/dev/null || touch "$LOCK"
+    trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+    rm -f "$AWAY"
+  fi
+  mount_drives
+  at_home && connect_nas
+  (( DRY )) && { info "Dry run (redock) finished – nothing was changed."; exit 0; }
+  lines=()
+  (( ${#mounted} ))     && lines+=("Mounted: ${(j:, :)mounted}")
+  (( ${#connected} ))   && lines+=("Connected: ${(j:, :)connected}")
+  (( ${#not_mounted} )) && lines+=("Could not mount: ${(j:, :)not_mounted}")
+  (( ${#locked} ))      && lines+=("${(j:, :)locked} is encrypted and stays locked until you unplug the cable and plug it in again.")
+  (( ${#lines} ))       || lines+=("Everything was already connected.")
+  log "redock: ${(j:; :)lines}"
+  print -r -- "${(F)lines}"
+  popup "${(F)lines}" note
+  exit 0
+fi
+
 # ------------------------------------------------------------ stay or leave?
 if [[ -z $MODE ]]; then
   if (( DRY )); then
@@ -434,16 +500,16 @@ log "$MODE: ${(j:; :)lines}"
 if (( ${#failed} )); then
   err "$summary"
   warn "Quit the apps listed above and run again – or use 'undock -f' (risk of data loss)."
-  popup "Do NOT unplug yet."$'\n\n'"$summary" stop
+  popup "Do NOT unplug yet."$'\n\n'"$summary" stop offer
   exit 1
 elif (( ${#nas_busy} )); then
   err "$summary"
-  popup "You can unplug, but do NOT leave yet."$'\n\n'"$summary"$'\n\n'"Close the open files on the NAS and try again." stop
+  popup "You can unplug, but do NOT leave yet."$'\n\n'"$summary"$'\n\n'"Close the open files on the NAS and try again." stop offer
   exit 1
 elif [[ $MODE == leave ]]; then
   ok "$summary"; ok "Safe to unplug and leave."
-  popup "$summary"$'\n\n'"Safe to unplug and leave." note
+  popup "$summary"$'\n\n'"Safe to unplug and leave." note offer
 else
   ok "$summary"; ok "Safe to unplug."
-  popup "$summary"$'\n\n'"Safe to unplug. NAS and internet stay connected." note
+  popup "$summary"$'\n\n'"Safe to unplug. NAS and internet stay connected." note offer
 fi

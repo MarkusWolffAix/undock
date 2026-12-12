@@ -26,6 +26,16 @@ The shortcut asks where you are going:
 A running Time Machine backup is stopped and resumes the next time. Cancel or no answer
 changes nothing. Wait for `Safe to unplug` before pulling the cable.
 
+## Not leaving after all
+
+Click **Reconnect** in the result window, or press the shortcut again: it notices that the
+drives are already ejected and offers to reconnect. That mounts the drives again and, at
+home, reconnects the NAS.
+
+Encrypted volumes (an encrypted Time Machine disk, for example) stay locked after ejecting.
+undock says so; unplug the cable and plug it in again, and macOS unlocks them. Disk images
+are not reopened.
+
 ## Coming back
 
 A small background agent runs when the network changes, when a drive is mounted, and
@@ -72,6 +82,7 @@ the installer tells you the line for `~/.zshrc` if it is not.
 |---|---|
 | `undock` | ask, then stay or leave |
 | `undock stay` / `undock leave` | without asking |
+| `undock redock` | not leaving after all: mount the drives again, reconnect the NAS |
 | `undock reconnect` | what the agent does |
 | `undock setup` | remember this network as home, add the connected shares |
 | `-n` | dry run, changes nothing |
